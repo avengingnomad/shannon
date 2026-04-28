@@ -1,0 +1,194 @@
+name: Shannon Pentest Scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'Target URL (e.g. http://192.168.1.100:8080)'
+        required: true
+        type: string
+      workspace:
+        description: 'Workspace name — leave blank to auto-generate from hostname + run ID'
+        required: false
+        type: string
+        default: ''
+      repo:
+        description: 'Absolute path to source code on this Mac, or "none" to scan without source'
+        required: false
+        type: string
+        default: 'none'
+      pipeline_testing:
+        description: 'Use minimal prompts for a fast test run (skips slow recon tools)'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  scan:
+    name: Pentest Scan
+    runs-on: self-hosted
+
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+    steps:
+      # 1. Check out Shannon so ./shannon and all source files are available
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # 2. Build the CLI (apps/cli/dist/index.mjs is gitignored, must be compiled each run)
+      - name: Build CLI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @keygraph/shannon run build
+
+      # 3. Build the worker Docker image only if it is not already cached locally.
+      #    This avoids a slow rebuild on every run while still building on first use.
+      - name: Build worker image (if not cached)
+        run: |
+          if docker image inspect shannon-worker > /dev/null 2>&1; then
+            echo "shannon-worker image already present — skipping build."
+          else
+            echo "Building shannon-worker image..."
+            ./shannon build
+          fi
+
+      # 4. Derive a stable, human-readable workspace name for this run.
+      #    Using run_id + run_attempt ensures uniqueness across concurrent scans.
+      - name: Resolve workspace name
+        id: workspace
+        run: |
+          if [ -n "${{ inputs.workspace }}" ]; then
+            echo "name=${{ inputs.workspace }}" >> "$GITHUB_OUTPUT"
+          else
+            HOSTNAME=$(echo "${{ inputs.url }}" \
+              | sed 's|.*://||' \
+              | sed 's|[:/].*||' \
+              | tr '.' '-' \
+              | tr -cd '[:alnum:]-' \
+              | cut -c1-40)
+            echo "name=${HOSTNAME}-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 5. Resolve the repo path.
+      #    "none" (or blank) → create a temporary directory with git init so
+      #    Shannon's preflight check passes even without real source code.
+      - name: Resolve repo path
+        id: repo
+        run: |
+          REPO_INPUT="${{ inputs.repo }}"
+          if [ -z "${REPO_INPUT}" ] || [ "${REPO_INPUT}" = "none" ]; then
+            TMPDIR_PATH=$(mktemp -d /tmp/shannon-empty-repo-XXXXXX)
+            git -C "${TMPDIR_PATH}" init -q
+            echo "path=${TMPDIR_PATH}" >> "$GITHUB_OUTPUT"
+            echo "is_temp=true" >> "$GITHUB_OUTPUT"
+            echo "No source repo — created empty git repo at ${TMPDIR_PATH}"
+          else
+            if [ ! -d "${REPO_INPUT}" ]; then
+              echo "ERROR: repo path does not exist: ${REPO_INPUT}" >&2
+              exit 1
+            fi
+            echo "path=${REPO_INPUT}" >> "$GITHUB_OUTPUT"
+            echo "is_temp=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 6. Launch the scan.
+      #    ./shannon start returns immediately after spawning the worker container.
+      - name: Start scan
+        run: |
+          PIPELINE_FLAG=""
+          if [ "${{ inputs.pipeline_testing }}" = "true" ]; then
+            PIPELINE_FLAG="--pipeline-testing"
+          fi
+
+          ./shannon start \
+            --url "${{ inputs.url }}" \
+            --repo "${{ steps.repo.outputs.path }}" \
+            --workspace "${{ steps.workspace.outputs.name }}" \
+            ${PIPELINE_FLAG}
+
+      # 7. Tail the workflow log until the scan completes.
+      #
+      #    ./shannon logs exits (code 0) the moment it sees the line:
+      #      "Workflow COMPLETED" or "Workflow FAILED"
+      #    (COMPLETION_PATTERN in apps/cli/src/commands/logs.ts)
+      #
+      #    The log may take a few seconds to appear after the worker starts,
+      #    so we poll briefly before handing off to ./shannon logs.
+      - name: Wait for scan (streaming logs)
+        run: |
+          WORKSPACE="${{ steps.workspace.outputs.name }}"
+          LOG_FILE="workspaces/${WORKSPACE}/workflow.log"
+
+          echo "Waiting for workflow log to appear at: ${LOG_FILE}"
+          for i in $(seq 1 30); do
+            [ -f "${LOG_FILE}" ] && break
+            sleep 2
+          done
+
+          if [ ! -f "${LOG_FILE}" ]; then
+            echo "ERROR: Workflow log never appeared. Worker may have failed to start." >&2
+            echo "Check 'docker ps' and 'docker logs' on the runner Mac for details." >&2
+            exit 1
+          fi
+
+          ./shannon logs "${WORKSPACE}"
+
+      # 8. Determine the scan outcome by inspecting the completion marker.
+      #    ./shannon logs always exits 0; we grep the log to get the real status.
+      - name: Check scan outcome
+        id: outcome
+        run: |
+          LOG_FILE="workspaces/${{ steps.workspace.outputs.name }}/workflow.log"
+          if grep -q "^Workflow COMPLETED$" "${LOG_FILE}"; then
+            echo "status=completed" >> "$GITHUB_OUTPUT"
+            echo "Scan completed successfully."
+          elif grep -q "^Workflow FAILED$" "${LOG_FILE}"; then
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            echo "Scan reported FAILED." >&2
+          else
+            echo "status=unknown" >> "$GITHUB_OUTPUT"
+            echo "No completion marker found in log — worker may have crashed." >&2
+          fi
+
+      # 9. Upload the full workspace (audit log, session metadata, deliverables).
+      #    Runs on success and failure so partial results from crashed scans are preserved.
+      - name: Upload workspace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-${{ steps.workspace.outputs.name }}
+          path: workspaces/${{ steps.workspace.outputs.name }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+      # 10. Upload deliverables from the target repo's .shannon/ directory.
+      #     Skipped when repo=none because the temp dir is cleaned up in step 12.
+      - name: Upload repo deliverables
+        if: always() && steps.repo.outputs.is_temp == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: deliverables-${{ steps.workspace.outputs.name }}
+          path: ${{ steps.repo.outputs.path }}/.shannon/deliverables/
+          if-no-files-found: warn
+          retention-days: 30
+
+      # 11. Remove the temporary empty repo created in step 5 (if applicable).
+      - name: Cleanup temp repo
+        if: always() && steps.repo.outputs.is_temp == 'true'
+        run: rm -rf "${{ steps.repo.outputs.path }}"
+
+      # 12. Fail the job if the scan itself reported failure or an unknown outcome.
+      #     This step runs last so artifacts are always uploaded before the job fails.
+      - name: Fail on scan error
+        if: steps.outcome.outputs.status != 'completed'
+        run: |
+          STATUS="${{ steps.outcome.outputs.status }}"
+          if [ "${STATUS}" = "failed" ]; then
+            echo "Scan completed but reported FAILED status. Check the uploaded workspace artifact for details." >&2
+          else
+            echo "Scan outcome unknown (status=${STATUS}). Worker may have crashed. Check docker logs on the runner Mac." >&2
+          fi
+          exit 1
